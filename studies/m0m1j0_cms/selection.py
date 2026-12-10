@@ -70,6 +70,24 @@ JET_PT_MIN_GEV = 30.0
 JET_ETA_MAX = 2.5
 JET_LEPTON_CLEAN_DR = 0.4
 
+
+PHOTON_PT_MIN = 25
+PHOTON_ETA_MAX = 2.37
+
+# ECAL crack rejection
+PHOTON_CRACK_ETA_MIN = 1.4442
+PHOTON_CRACK_ETA_MAX = 1.566
+
+PHOTON_CUTBASED_MIN = 1  # 1 = Loose in CMS NanoAOD Photon_cutBased
+
+PHOTON_LEPTON_DR = 0.4
+PHOTON_JET_DR = 0.4
+
+PHOTON_BRANCHES = (
+    "nPhoton", "Photon_pt", "Photon_eta", "Photon_phi",
+    "Photon_cutBased", "Photon_electronVeto",
+)
+
 # Official CMS DeepJet medium WP for UL2016 postVFP, decided by Maryna 20 Oct
 # 2026. Run2016G+H data and the UL16 postVFP MC are both postVFP. It replaces
 # 0.2598, which is the UL2016 preVFP medium value (the old comment here wrongly
@@ -195,6 +213,68 @@ def select_electrons(events: ak.Array) -> ak.Array:
     )
     return electrons[mask]
 
+def select_photons(events:ak.Array) -> ak.Array:
+    photons = ak.zip({
+        "pt": events.Photon_pt,
+        "eta": events.Photon_eta,
+        "phi": events.Photon_phi,
+        "mass": events.Photon_mass if "Photon_mass" in events.fields else ak.zeros_like(events.Photon_pt),
+        "cutBased": events.Photon_cutBased,
+        "electronVeto": events.Photon_electronVeto,
+    })
+    abs_eta = abs(photons.eta)
+    in_ecal_crack = (abs_eta > PHOTON_CRACK_ETA_MIN) & (abs_eta < PHOTON_CRACK_ETA_MAX)
+    mask = (
+        (photons.pt > PHOTON_PT_MIN)
+        & (abs_eta < PHOTON_ETA_MAX)
+        & (~in_ecal_crack)
+        & (photons.cutBased >= PHOTON_CUTBASED_MIN)
+        & photons.electronVeto
+    )
+    return photons[mask]
+
+def _remove_overlapping(targets: ak.Array, references: ak.Array, dr_min: float) -> ak.Array:
+    """Drop objects in `targets` within delta-R < `dr_min` of any object in `references`."""
+    targets_p4 = _p4(targets)
+    refs_p4 = _p4(references)
+    pairs_t, pairs_r = ak.unzip(ak.cartesian([targets_p4, refs_p4], nested=True))
+    min_dr = ak.fill_none(ak.min(pairs_t.deltaR(pairs_r), axis=-1), dr_min + 1.0)
+    return targets[min_dr >= dr_min]
+
+
+def clean_photons_and_jets(
+    photons: ak.Array,
+    muons: ak.Array,
+    electrons: ak.Array,
+    jets: Dict[str, ak.Array],
+) -> tuple[ak.Array, Dict[str, ak.Array]]:
+    """ATLAS-style photon overlap removal (dr < 0.4):
+    1. Drop photons overlapping with selected muons or electrons.
+    2. Drop light jets and b-jets overlapping with surviving photons.
+    """
+    leptons = ak.concatenate([muons, electrons], axis=1)
+    clean_photons = _remove_overlapping(photons, leptons, PHOTON_LEPTON_DR)
+    clean_jets = {
+        "Jets": _remove_overlapping(jets["Jets"], clean_photons, PHOTON_JET_DR),
+        "BJets": _remove_overlapping(jets["BJets"], clean_photons, PHOTON_JET_DR),
+    }
+    return clean_photons, clean_jets
+
+def build_object_record(
+    muons: ak.Array,
+    electrons: ak.Array,
+    jets: Dict[str, ak.Array],
+    photons: ak.Array = None,
+) -> ak.Array:
+    fields = {
+        "Electrons": electrons,
+        "Muons": muons,
+        "Jets": jets["Jets"],
+        "BJets": jets["BJets"],
+    }
+    if photons is not None:
+        fields["Photons"] = photons
+    return ak.zip(fields, depth_limit=1)
 
 def _clean_and_cut_jets(
     raw_jets: ak.Array, muons: ak.Array, electrons: ak.Array, apply_lepton_cleaning: bool = True
@@ -405,6 +485,7 @@ def select_event_selection_cutflow(
     apply_muon_iso: bool = True,
     apply_jet_lepton_cleaning: bool = True,
     trigger_branches=TRIGGER_BRANCHES,
+    enable_photons: bool = False , 
 ) -> Dict[str, ak.Array]:
     """Runs the full per-event selection chain and returns everything
     downstream code (histograms.py, the outlier-event list) needs,
@@ -460,7 +541,12 @@ def select_event_selection_cutflow(
     muons = select_muons(triggered, extra_fields=muon_extra_fields, apply_iso=apply_muon_iso)
     electrons = select_electrons(triggered)
     jets = select_and_split_jets(triggered, muons, electrons, apply_lepton_cleaning=apply_jet_lepton_cleaning)
-
+    
+    photons = None
+    if enable_photons:
+        raw_photons = select_photons(triggered)
+        photons, jets = clean_photons_and_jets(raw_photons, muons, electrons, jets)
+    
     has_ge2mu = ak.num(muons) >= 2
     n_after_ge2mu = int(ak.sum(has_ge2mu))
 
@@ -477,8 +563,9 @@ def select_event_selection_cutflow(
     mass = apply_z_peak_and_mass_cutoff(raw_mass)
     n_after_z_peak_and_mass_cutoff = int(ak.sum(~np.isnan(ak.to_numpy(mass))))
 
-    obj_record = build_object_record(sel_muons, sel_electrons, sel_jets)
-
+    sel_photons = photons[final_mask] if photons is not None else None
+    obj_record = build_object_record(sel_muons, sel_electrons, sel_jets, photons=sel_photons)
+    
     return {
         "n_after_golden_json": n_after_golden,
         "n_after_trigger": n_after_trigger,
