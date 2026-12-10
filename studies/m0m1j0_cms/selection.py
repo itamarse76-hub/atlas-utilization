@@ -260,22 +260,6 @@ def clean_photons_and_jets(
     }
     return clean_photons, clean_jets
 
-def build_object_record(
-    muons: ak.Array,
-    electrons: ak.Array,
-    jets: Dict[str, ak.Array],
-    photons: ak.Array = None,
-) -> ak.Array:
-    fields = {
-        "Electrons": electrons,
-        "Muons": muons,
-        "Jets": jets["Jets"],
-        "BJets": jets["BJets"],
-    }
-    if photons is not None:
-        fields["Photons"] = photons
-    return ak.zip(fields, depth_limit=1)
-
 def _clean_and_cut_jets(
     raw_jets: ak.Array, muons: ak.Array, electrons: ak.Array, apply_lepton_cleaning: bool = True
 ) -> ak.Array:
@@ -458,17 +442,26 @@ def leading_jet_pt(jets: ak.Array) -> ak.Array:
     return ak.fill_none(padded[:, 0].pt, np.nan)
 
 
-def build_object_record(muons: ak.Array, electrons: ak.Array, jets: Dict[str, ak.Array]) -> ak.Array:
+def build_object_record(
+    muons: ak.Array,
+    electrons: ak.Array,
+    jets: Dict[str, ak.Array],
+    photons: ak.Array = None,
+) -> ak.Array:
     """Zips selected objects into the canonical field-name layout
-    (Electrons/Muons/Jets/BJets) that
+    (Electrons/Muons/Jets/BJets/Photons) that
     ``services.calculations.physics_calcs.group_by_final_state`` expects
     -- reusing that function directly for the final-state category string
     rather than re-deriving its counting/capping logic."""
-    return ak.zip(
-        {"Electrons": electrons, "Muons": muons, "Jets": jets["Jets"], "BJets": jets["BJets"]},
-        depth_limit=1,
-    )
-
+    fields = {
+        "Electrons": electrons,
+        "Muons": muons,
+        "Jets": jets["Jets"],
+        "BJets": jets["BJets"],
+    }
+    if photons is not None:
+        fields["Photons"] = photons
+    return ak.zip(fields, depth_limit=1)
 
 def apply_z_peak_and_mass_cutoff(mass: ak.Array) -> ak.Array:
     """Mirrors config.yaml's z_peak_cutoff (115 GeV) and max_mass_cutoff
